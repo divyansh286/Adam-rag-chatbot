@@ -1,47 +1,64 @@
+"""In-memory RAG service with lazy models and bounded retrieval."""
+from functools import lru_cache
+from threading import RLock
+import os
 import faiss
 import numpy as np
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, pipeline
-from sentence_transformers import SentenceTransformer
 
-# Load embedding model
-embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-
-# FAISS index (in-memory)
-dimension = 384  # MiniLM embedding size
-index = faiss.IndexFlatL2(dimension)
+lock = RLock()
 documents = []
-doc_embeddings = None
+index = None
 
-# Load generation model
-tokenizer = AutoTokenizer.from_pretrained("google/flan-t5-small")
-generator = AutoModelForSeq2SeqLM.from_pretrained("google/flan-t5-small")
-summarizer = pipeline("text2text-generation", model=generator, tokenizer=tokenizer)
+@lru_cache(maxsize=1)
+def get_embedder():
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+
+@lru_cache(maxsize=1)
+def get_generator():
+    from transformers import pipeline
+    return pipeline("text2text-generation", model=os.getenv("ADAM_MODEL", "google/flan-t5-small"))
+
+def chunk_text(text, size=100, overlap=15):
+    words = text.split()
+    return [" ".join(words[i:i+size]) for i in range(0, len(words), size-overlap)
+            if i == 0 or i+overlap < len(words)]
 
 def add_documents(texts):
-    """Embed and add documents to FAISS index"""
-    global doc_embeddings, documents
-    embeddings = embedder.encode(texts, convert_to_numpy=True)
-    if doc_embeddings is None:
-        doc_embeddings = embeddings
-    else:
-        doc_embeddings = np.vstack((doc_embeddings, embeddings))
-    index.add(embeddings)
-    documents.extend(texts)
+    global index
+    chunks = [chunk for text in texts for chunk in chunk_text(text)]
+    if not chunks:
+        raise ValueError("Provide at least one non-empty document")
+    with lock:
+        if len(documents) + len(chunks) > 10000:
+            raise ValueError("Index capacity exceeded")
+        vectors = np.ascontiguousarray(get_embedder().encode(chunks), dtype=np.float32)
+        if index is None:
+            index = faiss.IndexFlatL2(vectors.shape[1])
+        index.add(vectors)
+        documents.extend(chunks)
+    return len(chunks)
 
 def retrieve(query, top_k=3):
-    """Retrieve top-k documents using FAISS"""
-    q_emb = embedder.encode([query], convert_to_numpy=True)
-    D, I = index.search(q_emb, top_k)
-    return [documents[i] for i in I[0]]
+    with lock:
+        if index is None or not documents:
+            return []
+        vector = np.ascontiguousarray(get_embedder().encode([query]), dtype=np.float32)
+        distances, ids = index.search(vector, min(max(1, top_k), len(documents)))
+        return [{"chunk_id": int(i), "text": documents[i], "distance": float(d)}
+                for d, i in zip(distances[0], ids[0]) if 0 <= i < len(documents)]
 
 def generate_answer(query, context):
-    """Generate answer using FLAN-T5 given retrieved context"""
-    prompt = f"Context: {context}\n\nQuestion: {query}\nAnswer:"
-    outputs = summarizer(prompt, max_length=128, do_sample=False)
-    return outputs[0]["generated_text"]
+    with lock:
+        generator = get_generator()
+        prompt = f"Answer using the context. If insufficient, say so. Question: {query}\nContext: {context}"
+        return generator(prompt, max_new_tokens=128, truncation=True, do_sample=False)[0]["generated_text"]
+
+def rag_result(query, top_k=3):
+    hits = retrieve(query, top_k)
+    if not hits:
+        return {"answer": "No documents indexed. Add documents first.", "sources": []}
+    return {"answer": generate_answer(query, "\n".join(h["text"] for h in hits)), "sources": hits}
 
 def rag_pipeline(query):
-    """Full retrieval-augmented generation pipeline"""
-    retrieved_docs = retrieve(query)
-    context = " ".join(retrieved_docs)
-    return generate_answer(query, context)
+    return rag_result(query)["answer"]
